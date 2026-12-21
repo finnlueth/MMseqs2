@@ -19,6 +19,7 @@ set(TESTS
         TestKwayMerge.cpp
         TestMultipleAlignment.cpp
         TestProfileAlignment.cpp
+        TestProfileProfile.cpp
         TestPSSM.cpp
         TestPSSMPrune.cpp
         TestDBReaderZstd.cpp

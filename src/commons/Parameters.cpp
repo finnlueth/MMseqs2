@@ -81,6 +81,10 @@ Parameters::Parameters():
         PARAM_REALIGN(PARAM_REALIGN_ID, "--realign", "Realign hits", "Compute more conservative, shorter alignments (scores and E-values not changed)", typeid(bool), (void *) &realign, "", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_MIN_SEQ_ID(PARAM_MIN_SEQ_ID_ID, "--min-seq-id", "Seq. id. threshold", "List matches above this sequence identity (for clustering) (range 0.0-1.0)", typeid(float), (void *) &seqIdThr, "^0(\\.[0-9]+)?|1(\\.0+)?$", MMseqsParameter::COMMAND_ALIGN),
         PARAM_MIN_ALN_LEN(PARAM_MIN_ALN_LEN_ID, "--min-aln-len", "Min alignment length", "Minimum alignment length (range 0-INT_MAX)", typeid(int), (void *) &alnLenThr, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_ALIGN),
+        PARAM_PROFILE_SCORE(PARAM_PROFILE_SCORE_ID, "--profile-score", "Profile score", "Required method: reciprocal, overlap, expected, forward, reverse, half, legacy, normalized-reciprocal or normalized-expected", typeid(std::string), &profileScore, "^.*$"),
+        PARAM_PROFILE_GAP_OPEN(PARAM_PROFILE_GAP_OPEN_ID, "--profile-gap-open", "Profile gap open", "First gap position cost in bits", typeid(double), &profileGapOpen, "^([0-9]+([.][0-9]*)?|[.][0-9]+)$"),
+        PARAM_PROFILE_GAP_EXTEND(PARAM_PROFILE_GAP_EXTEND_ID, "--profile-gap-extend", "Profile gap extension", "Additional gap position cost in bits", typeid(double), &profileGapExtend, "^([0-9]+([.][0-9]*)?|[.][0-9]+)$"),
+        PARAM_PROFILE_OFFSET(PARAM_PROFILE_OFFSET_ID, "--profile-offset", "Profile score offset", "Add once per unmasked match cell in bits", typeid(double), &profileOffset, "^-?([0-9]+([.][0-9]*)?|[.][0-9]+)$"),
         PARAM_SCORE_BIAS(PARAM_SCORE_BIAS_ID, "--score-bias", "Score bias", "Score bias when computing SW alignment (in bits)", typeid(float), (void *) &scoreBias, "^-?[0-9]*(\\.[0-9]+)?$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_REALIGN_SCORE_BIAS(PARAM_REALIGN_SCORE_BIAS_ID, "--realign-score-bias", "Realign score bias", "Additional bias when computing realignment", typeid(float), (void *) &realignScoreBias, "^-?[0-9]*(\\.[0-9]+)?$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_REALIGN_MAX_SEQS(PARAM_REALIGN_MAX_SEQS_ID, "--realign-max-seqs", "Realign max seqs", "Maximum number of results to return in realignment", typeid(int), (void *) &realignMaxSeqs, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
@@ -780,6 +784,10 @@ Parameters::Parameters():
     profile2pssm.push_back(&PARAM_THREADS);
     profile2pssm.push_back(&PARAM_COMPRESSED);
     profile2pssm.push_back(&PARAM_V);
+
+    profileprofilescore = {&PARAM_PROFILE_SCORE, &PARAM_PROFILE_GAP_OPEN,
+                           &PARAM_PROFILE_GAP_EXTEND, &PARAM_PROFILE_OFFSET,
+                           &PARAM_THREADS, &PARAM_PRELOAD_MODE, &PARAM_V};
 
     // profile2seq (profile2consensus + profile2repseq)
     profile2seq.push_back(&PARAM_SUB_MAT);
@@ -2600,6 +2608,10 @@ void Parameters::setDefaults() {
     clusterReassignment = 0;
     clusterSteps = 3;
     preloadMode = 0;
+    profileScore.clear();
+    profileGapOpen = 5.5;
+    profileGapExtend = 0.5;
+    profileOffset = 0.0;
     scoreBias = 0.0;
     realignScoreBias = -0.2f;
     realignMaxSeqs = INT_MAX;

@@ -445,6 +445,8 @@ public:
     size_t diskSpaceLimit;               // Maximum disk space in bytes for sliced reverse profile search
     bool   splitAA;                      // Split database by amino acid count instead
     int    preloadMode;                  // Preload mode of database
+    std::string profileScore;
+    double profileGapOpen, profileGapExtend, profileOffset;
     float  scoreBias;                    // Add this bias to the score when computing the alignements
     float  realignScoreBias;             // Add this bias additionally when realigning
     int    realignMaxSeqs;               // Max alignments to realign
@@ -863,6 +865,10 @@ public:
     PARAMETER(PARAM_REALIGN)
     PARAMETER(PARAM_MIN_SEQ_ID)
     PARAMETER(PARAM_MIN_ALN_LEN)
+    PARAMETER(PARAM_PROFILE_SCORE)
+    PARAMETER(PARAM_PROFILE_GAP_OPEN)
+    PARAMETER(PARAM_PROFILE_GAP_EXTEND)
+    PARAMETER(PARAM_PROFILE_OFFSET)
     PARAMETER(PARAM_SCORE_BIAS)
     PARAMETER(PARAM_REALIGN_SCORE_BIAS)
     PARAMETER(PARAM_REALIGN_MAX_SEQS)
@@ -1303,6 +1309,7 @@ public:
     std::vector<MMseqsParameter*> createtaxdb;
     std::vector<MMseqsParameter*> profile2pssm;
     std::vector<MMseqsParameter*> profile2neff;
+    std::vector<MMseqsParameter*> profileprofilescore;
     std::vector<MMseqsParameter*> profile2seq;
     std::vector<MMseqsParameter*> besthitbyset;
     std::vector<MMseqsParameter*> combinepvalbyset;

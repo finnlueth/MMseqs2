@@ -2,6 +2,7 @@
 #define COMMANDDECLARATIONS_H
 #include "Command.h"
 
+extern int profileprofilescore(int argc, const char **argv, const Command& command);
 extern int align(int argc, const char **argv, const Command& command);
 extern int alignall(int argc, const char **argv, const Command& command);
 extern int alignbykmer(int argc, const char **argv, const Command& command);
