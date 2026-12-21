@@ -211,7 +211,8 @@ public:
 
     char* getData(size_t id, int thrIdx);
 
-    char* getDataCompressed(size_t id, int thrIdx);
+    // A nonzero expected length includes the final NUL and requests an exact decode.
+    char* getDataCompressed(size_t id, int thrIdx, size_t expectedLength = 0);
 
     char* getUnpadded(size_t id, int thrIdx);
 

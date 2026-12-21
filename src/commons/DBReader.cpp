@@ -389,10 +389,11 @@ template <typename T> char* DBReader<T>::getUnpadded(size_t id, int thrIdx) {
     return compressedBuffers[thrIdx];
 }
 
-template <typename T> char* DBReader<T>::getDataCompressed(size_t id, int thrIdx) {
+template <typename T> char* DBReader<T>::getDataCompressed(size_t id, int thrIdx, size_t expectedLength) {
     char *data = getDataUncompressed(id);
 
-    unsigned int cSize = *(reinterpret_cast<unsigned int *>(data));
+    unsigned int cSize;
+    memcpy(&cSize, data, sizeof(cSize));
 
     size_t totalSize = 0;
     const void *cBuff = static_cast<void *>(data + sizeof(unsigned int));
@@ -400,21 +401,29 @@ template <typename T> char* DBReader<T>::getDataCompressed(size_t id, int thrIdx
     bool isCompressed = (dataStart[cSize] == 0) ? true : false;
     if(isCompressed){
         ZSTD_inBuffer input = {cBuff, cSize, 0};
+        ZSTD_outBuffer output = {compressedBuffers[thrIdx], compressedBufferSizes[thrIdx], 0};
         while (input.pos < input.size) {
-            ZSTD_outBuffer output = {compressedBuffers[thrIdx], compressedBufferSizes[thrIdx], 0};
             // size of next compressed block
             size_t toRead = ZSTD_decompressStream(dstream[thrIdx], &output, &input);
             if (ZSTD_isError(toRead)) {
                 Debug(Debug::ERROR) << id << " ZSTD_decompressStream " << ZSTD_getErrorName(toRead) << "\n";
                 EXIT(EXIT_FAILURE);
             }
-            totalSize += output.pos;
+            totalSize = output.pos;
+            if (expectedLength && (totalSize >= expectedLength || (input.pos == input.size && toRead != 0))) {
+                Debug(Debug::ERROR) << "Invalid compressed entry at id " << id << "\n";
+                EXIT(EXIT_FAILURE);
+            }
         }
-        compressedBuffers[thrIdx][totalSize] = '\0';
     }else{
-        memcpy(compressedBuffers[thrIdx], cBuff, cSize);
-        compressedBuffers[thrIdx][cSize] = '\0';
+        totalSize = cSize;
     }
+    if (expectedLength && totalSize + 1 != expectedLength) {
+        Debug(Debug::ERROR) << "Unexpected decoded length at id " << id << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    if (!isCompressed) memcpy(compressedBuffers[thrIdx], cBuff, cSize);
+    compressedBuffers[thrIdx][totalSize] = '\0';
     return compressedBuffers[thrIdx];
 }
 

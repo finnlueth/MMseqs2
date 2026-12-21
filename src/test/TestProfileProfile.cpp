@@ -14,5 +14,9 @@ int main() {
     if (ProfileProfile::align(0, 2, 5, .5, scratch, wide) != 0) return 3;
     auto negative = [](size_t, size_t) { return -0.125; };
     if (ProfileProfile::align(9, 12, 5, .5, scratch, negative) != 0) return 4;
+    auto single = [](size_t i, size_t j) { return (i * 2 == j) ? 20.0 : -100.0; };
+    if (ProfileProfile::align(2, 3, 5, .5, scratch, single) != 35) return 5;
+    auto positive = [](size_t, size_t) { return 32.0; };
+    if (ProfileProfile::align(2049, 2049, 5, .5, scratch, positive) != 65568) return 6;
     return 0;
 }

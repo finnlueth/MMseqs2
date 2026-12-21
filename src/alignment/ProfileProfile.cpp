@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <locale>
 #include <memory>
@@ -79,6 +80,10 @@ void prepare(Profile &out, Sequence &seq, const Alphabet &alphabet, Method metho
         for (size_t a = 0; a < states; ++a) {
             p[a] = alphabet.background[a] * std::exp2(row[a] / 8.0);
             z += p[a];
+        }
+        if (!(z > 0 && std::isfinite(z))) {
+            Debug(Debug::ERROR) << "Invalid profile normalizer at key " << seq.getDbKey() << "\n";
+            EXIT(EXIT_FAILURE);
         }
         if (normalized(method)) out.logZ[i] = std::log2(z);
         if (probabilities(method)) {
@@ -159,6 +164,19 @@ void require(bool ok, const std::string &message) {
     }
 }
 
+// The compressed index stores decoded sizes. The on-disk frame starts with
+// its encoded size and ends with either a zero or a raw-payload marker.
+bool fits(Reader &db, size_t id, size_t available) {
+    if (!db.isCompressed()) return db.getEntryLen(id) <= available;
+    unsigned int bytes;
+    if (available <= sizeof(bytes)) return false;
+    const char *data = db.getDataUncompressed(id);
+    std::memcpy(&bytes, data, sizeof(bytes));
+    if (bytes >= available - sizeof(bytes)) return false;
+    unsigned char marker = data[sizeof(bytes) + bytes];
+    return marker == 0 || marker == 0xff;
+}
+
 struct Database {
     std::vector<std::unique_ptr<Reader>> readers;
     size_t columns = 0;
@@ -188,7 +206,7 @@ struct Database {
                 size_t offset = db.getOffset(i);
                 auto limit = std::upper_bound(ends.begin(), ends.end(), offset);
                 if (bytes <= 1 || (bytes - 1) % Sequence::PROFILE_READIN_SIZE ||
-                    limit == ends.end() || (!db.isCompressed() && bytes > *limit - offset) ||
+                    limit == ends.end() || !fits(db, i, *limit - offset) ||
                     (i && db.getDbKey(i-1) >= db.getDbKey(i)) || db.getDbKey(i) != key(i) ||
                     bytes != readers.front()->getEntryLen(i)) {
                     Debug(Debug::ERROR) << "Invalid or mismatched profile record in " << path << " at key " << db.getDbKey(i) << "\n";
@@ -197,6 +215,17 @@ struct Database {
                 columns += db.getSeqLen(i);
             }
             if (par.preloadMode == Parameters::PRELOAD_MODE_MMAP_TOUCH) db.readMmapedDataInMemory();
+        }
+        // Even a secondary-only run must preserve the primary DB's identity.
+        if (!channels.front().weight) {
+            Reader primary(prefix.c_str(), (prefix + ".index").c_str(), par.threads, Reader::USE_INDEX);
+            primary.open(Reader::SORT_BY_ID);
+            require(primary.getSize() == size(), "Mismatched primary profile count");
+            for (size_t i = 0; i < size(); ++i) {
+                require(primary.getDbKey(i) == key(i) && primary.getEntryLen(i) == readers.front()->getEntryLen(i),
+                        "Mismatched primary profile key or length");
+            }
+            primary.close();
         }
     }
 
@@ -212,7 +241,8 @@ struct Database {
         entry.resize(readers.size());
         for (size_t k = 0; k < readers.size(); ++k) {
             Reader &db = *readers[k];
-            const char *data = db.getData(i, thread);
+            const char *data = db.isCompressed() ? db.getDataCompressed(i, thread, db.getEntryLen(i))
+                                                 : db.getData(i, thread);
             require(data[db.getEntryLen(i)-1] == '\0', "Missing profile terminator");
             seq.mapSequence(i, key(i), data, db.getSeqLen(i));
             prepare(entry[k], seq, alphabets[k], method);
@@ -230,6 +260,12 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
             par.profileGapExtend > 0 && std::isfinite(par.profileOffset), "Require finite offset and gap open >= extension > 0");
     require(!FileUtil::fileExists(par.db3.c_str()) && !FileUtil::fileExists(par.db3Index.c_str()) &&
             !FileUtil::fileExists((par.db3 + ".dbtype").c_str()), "Score database already exists");
+
+    for (int i = 0; i < par.threads; ++i) {
+        const std::string suffix = "." + std::to_string(i);
+        require(!FileUtil::fileExists((par.db3 + suffix).c_str()) &&
+                !FileUtil::fileExists((par.db3Index + suffix).c_str()), "Score database shard already exists");
+    }
 
     std::vector<Alphabet> alphabets;
     std::unique_ptr<SubstitutionMatrix> matrix;
