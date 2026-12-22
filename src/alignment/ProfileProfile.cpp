@@ -14,11 +14,13 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <locale>
 #include <memory>
 #include <numeric>
 #include <sstream>
+#include <unordered_map>
 #ifdef OPENMP
 #include <omp.h>
 #endif
@@ -188,16 +190,32 @@ const Scorer methods[] = {
     {"normalized-expected", NormalizedExpected, score<NormalizedExpected>}
 };
 
+[[noreturn]] void fail(const std::string &message) {
+    Debug(Debug::ERROR) << message << "\n";
+    EXIT(EXIT_FAILURE);
+}
+
 void require(bool ok, const std::string &message) {
-    if (!ok) {
-        Debug(Debug::ERROR) << message << "\n";
-        EXIT(EXIT_FAILURE);
+    if (!ok) fail(message);
+}
+
+std::vector<size_t> fileEnds(Reader &db) {
+    std::vector<size_t> ends;
+    size_t end = 0;
+    for (size_t f = 0; f < db.getDataFileCnt(); ++f) {
+        end += db.getDataSizeForFile(f);
+        ends.push_back(end);
     }
+    return ends;
 }
 
 // The compressed index stores decoded sizes. The on-disk frame starts with
 // its encoded size and ends with either a zero or a raw-payload marker.
-bool fits(Reader &db, size_t id, size_t available) {
+bool fits(Reader &db, size_t id, const std::vector<size_t> &ends) {
+    const size_t offset = db.getOffset(id);
+    auto limit = std::upper_bound(ends.begin(), ends.end(), offset);
+    if (limit == ends.end()) return false;
+    const size_t available = *limit - offset;
     if (!db.isCompressed()) return db.getEntryLen(id) <= available;
     unsigned int bytes;
     if (available <= sizeof(bytes)) return false;
@@ -206,6 +224,14 @@ bool fits(Reader &db, size_t id, size_t available) {
     if (bytes >= available - sizeof(bytes)) return false;
     unsigned char marker = data[sizeof(bytes) + bytes];
     return marker == 0 || marker == 0xff;
+}
+
+const char *record(Reader &db, size_t id, int thread) {
+    const size_t length = db.getEntryLen(id);
+    const char *data = db.isCompressed() ? db.getDataCompressed(id, thread, length)
+                                         : db.getDataUncompressed(id);
+    require(length && data[length - 1] == '\0', "Missing database record terminator");
+    return data;
 }
 
 struct Database {
@@ -226,18 +252,11 @@ struct Database {
                     !(Reader::getExtendedDbtype(type) & (Parameters::DBTYPE_EXTENDED_GPU | Parameters::DBTYPE_EXTENDED_AUX_SEQ)),
                     "Expected a native profile database: " + path);
             require(db.getSize() && db.getSize() == size(), "Empty or mismatched profile database: " + path);
-            std::vector<size_t> ends;
-            size_t end = 0;
-            for (size_t f = 0; f < db.getDataFileCnt(); ++f) {
-                end += db.getDataSizeForFile(f);
-                ends.push_back(end);
-            }
+            const auto ends = fileEnds(db);
             for (size_t i = 0; i < size(); ++i) {
                 size_t bytes = db.getEntryLen(i);
-                size_t offset = db.getOffset(i);
-                auto limit = std::upper_bound(ends.begin(), ends.end(), offset);
                 if (bytes <= 1 || (bytes - 1) % Sequence::PROFILE_READIN_SIZE ||
-                    limit == ends.end() || !fits(db, i, *limit - offset) ||
+                    !fits(db, i, ends) ||
                     (i && db.getDbKey(i-1) >= db.getDbKey(i)) || db.getDbKey(i) != key(i) ||
                     bytes != readers.front()->getEntryLen(i)) {
                     Debug(Debug::ERROR) << "Invalid or mismatched profile record in " << path << " at key " << db.getDbKey(i) << "\n";
@@ -272,13 +291,115 @@ struct Database {
         entry.resize(readers.size());
         for (size_t k = 0; k < readers.size(); ++k) {
             Reader &db = *readers[k];
-            const char *data = db.isCompressed() ? db.getDataCompressed(i, thread, db.getEntryLen(i))
-                                                 : db.getData(i, thread);
-            require(data[db.getEntryLen(i)-1] == '\0', "Missing profile terminator");
+            const char *data = record(db, i, thread);
             seq.mapSequence(i, key(i), data, db.getSeqLen(i));
             prepare(entry[k], seq, alphabets[k], method);
         }
     }
+};
+
+// A prefilter has no information about the target key space. Never infer
+// identity from numeric overlap, or from an accession or lookup source field.
+struct Candidates {
+    Reader pref;
+    Reader &target;
+    std::unordered_map<DBKeyType, size_t> mapping;
+
+    static bool number(const char *&p, const char *end, DBKeyType &value) {
+        const char *start = p;
+        value = 0;
+        while (p != end && *p >= '0' && *p <= '9') {
+            const unsigned int digit = *p++ - '0';
+            if (value > (std::numeric_limits<DBKeyType>::max() - digit) / 10) return false;
+            value = value * 10 + digit;
+        }
+        return p != start;
+    }
+
+    // Native prefilter rows also contain a signed score and diagonal.
+    static bool skipInteger(const char *&p, const char *end, char delimiter) {
+        if (p != end && *p == '-') ++p;
+        DBKeyType unused;
+        return number(p, end, unused) && p != end && *p++ == delimiter;
+    }
+
+    Candidates(const Parameters &par, const Database &queries, const Database &targets)
+        : pref(par.profileCandidates.c_str(), (par.profileCandidates + ".index").c_str(), par.threads,
+               Reader::USE_DATA | Reader::USE_INDEX), target(*targets.readers.front()) {
+        pref.open(Reader::SORT_BY_ID);
+        require(Parameters::isEqualDbtype(pref.getDbtype(), Parameters::DBTYPE_PREFILTER_RES),
+                "Expected a prefilter result DB for --profile-candidates");
+        const auto ends = fileEnds(pref);
+        for (size_t i = 0; i < pref.getSize(); ++i) {
+            if ((i && pref.getDbKey(i - 1) >= pref.getDbKey(i)) || !pref.getEntryLen(i) || !fits(pref, i, ends)) {
+                fail("Invalid or duplicate prefilter record at key " + std::to_string(pref.getDbKey(i)));
+            }
+        }
+        for (size_t i = 0; i < queries.size(); ++i) {
+            if (pref.getId(queries.key(i)) == DB_ENTRY_NOT_FOUND) {
+                fail("Missing prefilter query key " + std::to_string(queries.key(i)));
+            }
+        }
+        if (par.profileTargetMap == "native") return;
+        std::ifstream input(par.profileTargetMap);
+        require(input.is_open(), "Cannot open profile target map " + par.profileTargetMap);
+        mapping.reserve(targets.size());
+        std::vector<bool> seen(targets.size());
+        std::string line;
+        while (std::getline(input, line)) {
+            const char *p = line.data(), *end = p + line.size();
+            DBKeyType from, to;
+            if (!number(p, end, from) || p == end || *p++ != '\t' || !number(p, end, to) || p != end) {
+                fail("Expected two tab-separated keys at target map line " + std::to_string(mapping.size() + 1));
+            }
+            const size_t id = target.getId(to);
+            if (id == DB_ENTRY_NOT_FOUND || seen[id] || !mapping.emplace(from, id).second) {
+                fail("Unknown or duplicate key at target map line " + line);
+            }
+            seen[id] = true;
+        }
+        require(input.eof() && !input.bad() && mapping.size() == targets.size(),
+                "Target map must cover the complete target profile DB exactly once");
+    }
+
+    ~Candidates() { pref.close(); }
+
+    void read(DBKeyType key, int thread, std::vector<size_t> &ids) {
+        const size_t row = pref.getId(key);
+        const char *p = record(pref, row, thread);
+        const char *end = p + pref.getEntryLen(row) - 1;
+        ids.clear();
+        while (p != end) {
+            DBKeyType hit;
+            if (!number(p, end, hit) || p == end || *p++ != '\t' ||
+                !skipInteger(p, end, '\t') || !skipInteger(p, end, '\n')) {
+                fail("Malformed prefilter row for query " + std::to_string(key));
+            }
+            size_t id;
+            if (mapping.empty()) {
+                id = target.getId(hit);
+            } else {
+                const auto it = mapping.find(hit);
+                id = it == mapping.end() ? DB_ENTRY_NOT_FOUND : it->second;
+            }
+            if (id == DB_ENTRY_NOT_FOUND) {
+                fail("Unknown prefilter target " + std::to_string(hit) + " for query " + std::to_string(key));
+            }
+            ids.push_back(id);
+        }
+        std::sort(ids.begin(), ids.end());
+        if (std::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
+            fail("Duplicate prefilter target for query " + std::to_string(key));
+        }
+    }
+};
+
+// Positions in the output row are always in native key order. A null
+// index selects the complete target database without allocating a list.
+struct TargetList {
+    size_t size;
+    const size_t *ids;
+    size_t operator[](size_t i) const { return ids ? ids[i] : i; }
 };
 
 #ifdef MMSEQS_PROFILE_AVX2
@@ -286,6 +407,7 @@ struct BatchWorker {
     Simd::Features query, target;
     Simd::Workspace workspace;
     std::vector<double> results;
+    std::vector<size_t> order;
 };
 
 // Exhaustive scoring reuses the same four-target groups for every query.
@@ -300,22 +422,20 @@ struct Batches {
     std::vector<Simd::Features> cached;
     decltype(&Simd::align<20, 1>) kernel;
 
-    Batches(const Database &target, const std::vector<Alphabet> &channels, Method m, bool allowCache)
-        : db(target), alphabets(channels), method(m), dimensions(m == Overlap ? states : 2 * states),
-          order(db.size()) {
+    Batches(const Database &target, const std::vector<Alphabet> &channels, Method m, bool allowCache, bool filtered)
+        : db(target), alphabets(channels), method(m), dimensions(m == Overlap ? states : 2 * states) {
         static_assert(states == 20, "Unexpected profile alphabet size");
         for (size_t k = 0; k < alphabets.size(); ++k) weights[k] = alphabets[k].weight;
         kernel = method == Overlap
             ? (alphabets.size() == 1 ? Simd::align<20, 1> : Simd::align<20, 2>)
             : (alphabets.size() == 1 ? Simd::align<40, 1> : Simd::align<40, 2>);
-        std::iota(order.begin(), order.end(), size_t(0));
-        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            return db.readers.front()->getSeqLen(a) < db.readers.front()->getSeqLen(b);
-        });
+        if (filtered) return;
+        const TargetList all{db.size(), nullptr};
+        sortByLength(all, order);
         if (allowCache) {
             size_t bytes = 0;
             for (size_t j = 0; j < order.size(); j += Simd::lanes) {
-                bytes += sizeof(Simd::Features) + stride(j) *
+                bytes += sizeof(Simd::Features) + stride(all, order, j) *
                          (sizeof(int32_t) + dimensions * alphabets.size() * sizeof(float));
             }
             if (bytes < Util::getTotalSystemMemory() / 4) {
@@ -324,33 +444,45 @@ struct Batches {
         }
     }
 
-    size_t stride(size_t start) const {
-        const size_t last = std::min(start + Simd::lanes, order.size()) - 1;
-        const size_t length = db.readers.front()->getSeqLen(order[last]);
+    void sortByLength(TargetList list, std::vector<size_t> &slots) const {
+        slots.resize(list.size);
+        std::iota(slots.begin(), slots.end(), size_t(0));
+        std::stable_sort(slots.begin(), slots.end(), [&](size_t a, size_t b) {
+            return db.readers.front()->getSeqLen(list[a]) < db.readers.front()->getSeqLen(list[b]);
+        });
+    }
+
+    size_t stride(TargetList list, const std::vector<size_t> &slots, size_t start) const {
+        const size_t last = std::min(start + Simd::lanes, slots.size()) - 1;
+        const size_t length = db.readers.front()->getSeqLen(list[slots[last]]);
         return (length * Simd::lanes + 15) / 16 * 16;
     }
 
-    void prepareGroup(Simd::Features &group, size_t start, Entry &tmp, int thread, Sequence &seq) const {
-        group.reset(stride(start), dimensions, alphabets.size());
-        for (size_t l = 0; l < Simd::lanes && start + l < order.size(); ++l) {
-            db.read(tmp, order[start + l], thread, seq, alphabets, method);
-            pack(tmp, alphabets, method, group, false, l);
+    void prepareGroup(Simd::Features &group, size_t start, Entry &tmp, int thread, Sequence &seq,
+                      TargetList list, const std::vector<size_t> &slots, const std::vector<Entry> &targets) const {
+        group.reset(stride(list, slots, start), dimensions, alphabets.size());
+        for (size_t l = 0; l < Simd::lanes && start + l < slots.size(); ++l) {
+            const size_t id = list[slots[start + l]];
+            if (targets.empty()) db.read(tmp, id, thread, seq, alphabets, method);
+            pack(targets.empty() ? tmp : targets[id], alphabets, method, group, false, l);
         }
     }
 
     void compute(BatchWorker &w, const Entry &q, Entry &tmp, int thread,
-                 Sequence &seq, const Parameters &par) const {
+                 Sequence &seq, const Parameters &par, TargetList list, const std::vector<Entry> &targets) const {
+        if (list.ids) sortByLength(list, w.order);
+        const auto &slots = list.ids ? w.order : order;
         w.query.reset(q.front().consensus.size(), dimensions, alphabets.size());
         pack(q, alphabets, method, w.query, true);
-        w.results.resize(order.size());
+        w.results.resize(slots.size());
         const bool vectorLog = par.profileBackend == "avx2-vlog";
-        for (size_t j = 0; j < order.size(); j += Simd::lanes) {
-            if (cached.empty()) prepareGroup(w.target, j, tmp, thread, seq);
+        for (size_t j = 0; j < slots.size(); j += Simd::lanes) {
+            if (cached.empty()) prepareGroup(w.target, j, tmp, thread, seq, list, slots, targets);
             const auto &group = cached.empty() ? w.target : cached[j / Simd::lanes];
             const auto raw = kernel(w.query, group, weights, par.profileGapOpen, par.profileGapExtend,
                                     par.profileOffset, vectorLog, w.workspace);
-            for (size_t l = 0; l < Simd::lanes && j + l < order.size(); ++l) {
-                w.results[order[j + l]] = raw[l];
+            for (size_t l = 0; l < Simd::lanes && j + l < slots.size(); ++l) {
+                w.results[slots[j + l]] = raw[l];
             }
         }
     }
@@ -363,6 +495,10 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
     const auto scorer = std::find_if(std::begin(methods), std::end(methods),
                                      [&](const Scorer &s) { return par.profileScore == s.name; });
     require(scorer != std::end(methods), "Specify a valid --profile-score method");
+    const bool filtered = par.PARAM_PROFILE_CANDIDATES.wasSet;
+    require(filtered == par.PARAM_PROFILE_TARGET_MAP.wasSet &&
+            (!filtered || (!par.profileCandidates.empty() && !par.profileTargetMap.empty())),
+            "Specify --profile-candidates PREF and --profile-target-map native|FILE together");
     const bool batched = par.profileBackend != "reference";
     if (batched) {
         const bool vectorLog = par.profileBackend == "avx2-vlog";
@@ -370,7 +506,7 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
         require(scorer->method == Overlap || (!vectorLog && scorer->method == Expected),
                 "avx2 supports overlap and expected, avx2-vlog supports overlap only");
 #ifndef MMSEQS_PROFILE_AVX2
-        require(false, "Requested profile backend requires a build targeting AVX2 and FMA");
+        fail("Requested profile backend requires a build targeting AVX2 and FMA");
 #elif !defined(MMSEQS_PROFILE_MVEC)
         require(!vectorLog, "avx2-vlog requires a build with libmvec vector log2 support");
 #endif
@@ -413,6 +549,8 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
     }
     require(!alphabets.empty(), "At least one profile channel weight must be positive");
     Database query(par.db1, par, channels), target(par.db2, par, channels);
+    std::unique_ptr<Candidates> candidates;
+    if (filtered) candidates.reset(new Candidates(par, query, target));
     const size_t maxLen = std::max(query.readers.front()->getMaxSeqLen(), target.readers.front()->getMaxSeqLen());
     // Explicit mmap mode decodes only the current target or group per worker.
     const bool allowCache = par.preloadMode != Parameters::PRELOAD_MODE_MMAP;
@@ -420,13 +558,14 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
     std::unique_ptr<Batches> batches;
     if (batched) {
         require(alphabets.size() <= 2, "AVX2 supports at most two active channels");
-        batches.reset(new Batches(target, alphabets, scorer->method, allowCache));
+        batches.reset(new Batches(target, alphabets, scorer->method, allowCache, filtered));
     }
 #endif
     size_t bytes = target.columns * (1 + sizeof(Scores) + sizeof(double) +
                    (probabilities(scorer->method) ? sizeof(Distribution) : 0)) +
                    target.size() * (sizeof(Entry) + alphabets.size() * sizeof(Profile));
-    const bool cache = !batched && allowCache && bytes < Util::getTotalSystemMemory() / 4;
+    // Filtered SIMD groups differ by query. Cache individual profiles instead.
+    const bool cache = (!batched || filtered) && allowCache && bytes < Util::getTotalSystemMemory() / 4;
     std::vector<Entry> targets(cache ? target.size() : 0);
     DBWriter writer(par.db3.c_str(), par.db3Index.c_str(), par.threads, 0, Parameters::DBTYPE_GENERIC_DB);
     writer.open();
@@ -440,12 +579,15 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
         Sequence seq(maxLen + 1, Parameters::DBTYPE_HMM_PROFILE, matrix.get(), 0, false, false, false);
         Scratch scratch;
         Entry q, t;
+        std::vector<size_t> selected;
+        const TargetList all{target.size(), nullptr};
 #ifdef MMSEQS_PROFILE_AVX2
         BatchWorker worker;
         if (batched) {
 #pragma omp for
             for (size_t b = 0; b < batches->cached.size(); ++b) {
-                batches->prepareGroup(batches->cached[b], b * Simd::lanes, t, thread, seq);
+                batches->prepareGroup(batches->cached[b], b * Simd::lanes, t, thread, seq,
+                                      all, batches->order, targets);
             }
         }
 #endif
@@ -455,21 +597,27 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
         }
 #pragma omp for schedule(dynamic, 1)
         for (size_t i = 0; i < query.size(); ++i) {
+            TargetList list = all;
+            if (filtered) {
+                candidates->read(query.key(i), thread, selected);
+                list = {selected.size(), selected.data()};
+            }
             query.read(q, i, thread, seq, alphabets, scorer->method);
             const double *precomputed = nullptr;
 #ifdef MMSEQS_PROFILE_AVX2
-            if (batched) {
-                batches->compute(worker, q, t, thread, seq, par);
+            if (batched && list.size) {
+                batches->compute(worker, q, t, thread, seq, par, list, targets);
                 precomputed = worker.results.data();
             }
 #endif
             std::ostringstream rows;
             rows.imbue(std::locale::classic());
             rows << std::setprecision(std::numeric_limits<double>::max_digits10);
-            for (size_t j = 0; j < target.size(); ++j) {
+            for (size_t slot = 0; slot < list.size; ++slot) {
+                const size_t j = list[slot];
                 double raw;
                 if (precomputed) {
-                    raw = precomputed[j];
+                    raw = precomputed[slot];
                 } else {
                     if (!cache) target.read(t, j, thread, seq, alphabets, scorer->method);
                     raw = scorer->compute(q, cache ? targets[j] : t, alphabets, par, scratch);

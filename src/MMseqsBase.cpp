@@ -1240,7 +1240,7 @@ std::vector<Command> baseCommands = {
                 CITATION_MMSEQS2, {{"profileDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::profileDb },
                                           {"neffFile", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::genericDb }}},
         {"profileprofilescore", profileprofilescore, &par.profileprofilescore, COMMAND_PROFILE_PROFILE,
-                "Score every pair of amino acid profiles by local alignment",
+                "Score all or prefiltered pairs of amino acid profiles by local alignment",
                 "Generic DB with target key and raw score in bits per line, including zeros. No E-values.",
                 "MMseqs2 contributors", "<i:queryProfile> <i:targetProfile> <o:scoreDB>",
                 CITATION_MMSEQS2, {{"queryProfile", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::profileDb},
