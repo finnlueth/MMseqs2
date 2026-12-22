@@ -1,6 +1,7 @@
 set(alignment_header_files
         alignment/Alignment.h
         alignment/ProfileProfile.h
+        alignment/ProfileProfileSimd.h
         alignment/CompressedA3M.h
         alignment/EvalueComputation.h
         alignment/Matcher.h

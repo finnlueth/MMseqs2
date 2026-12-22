@@ -1,4 +1,5 @@
 #include "ProfileProfile.h"
+#include "ProfileProfileSimd.h"
 
 #include "CommandDeclarations.h"
 #include "DBReader.h"
@@ -16,6 +17,7 @@
 #include <iomanip>
 #include <locale>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #ifdef OPENMP
 #include <omp.h>
@@ -91,6 +93,35 @@ void prepare(Profile &out, Sequence &seq, const Alphabet &alphabet, Method metho
         }
     }
 }
+
+#ifdef MMSEQS_PROFILE_AVX2
+// Pack one prepared query or one lane of an initially zeroed target group.
+// Missing channels and padded suffixes retain zero features and no mask bit.
+void pack(const Entry &entry, const std::vector<Alphabet> &alphabets, Method method,
+          Simd::Features &out, bool query, size_t lane = 0) {
+    const size_t dimensions = method == Overlap ? states : 2 * states;
+    const size_t step = query ? 1 : out.mask.size();
+    for (size_t k = 0; k < entry.size(); ++k) {
+        const Profile &p = entry[k];
+        for (size_t i = 0; i < p.consensus.size(); ++i) {
+            if (p.consensus[i] == states) continue;
+            const size_t index = query ? i : i * Simd::lanes + lane;
+            out.mask[index] |= 1 << k;
+            float *dst = out.channel[k].data() + (query ? i * dimensions : index);
+            for (size_t a = 0; a < states; ++a) {
+                const double probability = p.probabilities[i][a];
+                if (method == Overlap) {
+                    dst[a * step] = probability / std::sqrt(alphabets[k].background[a]);
+                } else {
+                    // [score, p] dot [p, score], with scores in bits.
+                    dst[(a + (query ? 0 : states)) * step] = p.scores[i][a] / 8.f;
+                    dst[(a + (query ? states : 0)) * step] = probability;
+                }
+            }
+        }
+    }
+}
+#endif
 
 template<Method method>
 double term(const Profile &q, size_t i, const Profile &t, size_t j, const Alphabet &alphabet) {
@@ -250,12 +281,100 @@ struct Database {
     }
 };
 
+#ifdef MMSEQS_PROFILE_AVX2
+struct BatchWorker {
+    Simd::Features query, target;
+    Simd::Workspace workspace;
+    std::vector<double> results;
+};
+
+// Exhaustive scoring reuses the same four-target groups for every query.
+// Sort only the indirection array. Results are scattered back to DB order.
+struct Batches {
+    const Database &db;
+    const std::vector<Alphabet> &alphabets;
+    Method method;
+    size_t dimensions;
+    std::array<double, 2> weights = {};
+    std::vector<size_t> order;
+    std::vector<Simd::Features> cached;
+    decltype(&Simd::align<20, 1>) kernel;
+
+    Batches(const Database &target, const std::vector<Alphabet> &channels, Method m, bool allowCache)
+        : db(target), alphabets(channels), method(m), dimensions(m == Overlap ? states : 2 * states),
+          order(db.size()) {
+        static_assert(states == 20, "Unexpected profile alphabet size");
+        for (size_t k = 0; k < alphabets.size(); ++k) weights[k] = alphabets[k].weight;
+        kernel = method == Overlap
+            ? (alphabets.size() == 1 ? Simd::align<20, 1> : Simd::align<20, 2>)
+            : (alphabets.size() == 1 ? Simd::align<40, 1> : Simd::align<40, 2>);
+        std::iota(order.begin(), order.end(), size_t(0));
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return db.readers.front()->getSeqLen(a) < db.readers.front()->getSeqLen(b);
+        });
+        if (allowCache) {
+            size_t bytes = 0;
+            for (size_t j = 0; j < order.size(); j += Simd::lanes) {
+                bytes += sizeof(Simd::Features) + stride(j) *
+                         (sizeof(int32_t) + dimensions * alphabets.size() * sizeof(float));
+            }
+            if (bytes < Util::getTotalSystemMemory() / 4) {
+                cached.resize((order.size() + Simd::lanes - 1) / Simd::lanes);
+            }
+        }
+    }
+
+    size_t stride(size_t start) const {
+        const size_t last = std::min(start + Simd::lanes, order.size()) - 1;
+        const size_t length = db.readers.front()->getSeqLen(order[last]);
+        return (length * Simd::lanes + 15) / 16 * 16;
+    }
+
+    void prepareGroup(Simd::Features &group, size_t start, Entry &tmp, int thread, Sequence &seq) const {
+        group.reset(stride(start), dimensions, alphabets.size());
+        for (size_t l = 0; l < Simd::lanes && start + l < order.size(); ++l) {
+            db.read(tmp, order[start + l], thread, seq, alphabets, method);
+            pack(tmp, alphabets, method, group, false, l);
+        }
+    }
+
+    void compute(BatchWorker &w, const Entry &q, Entry &tmp, int thread,
+                 Sequence &seq, const Parameters &par) const {
+        w.query.reset(q.front().consensus.size(), dimensions, alphabets.size());
+        pack(q, alphabets, method, w.query, true);
+        w.results.resize(order.size());
+        const bool vectorLog = par.profileBackend == "avx2-vlog";
+        for (size_t j = 0; j < order.size(); j += Simd::lanes) {
+            if (cached.empty()) prepareGroup(w.target, j, tmp, thread, seq);
+            const auto &group = cached.empty() ? w.target : cached[j / Simd::lanes];
+            const auto raw = kernel(w.query, group, weights, par.profileGapOpen, par.profileGapExtend,
+                                    par.profileOffset, vectorLog, w.workspace);
+            for (size_t l = 0; l < Simd::lanes && j + l < order.size(); ++l) {
+                w.results[order[j + l]] = raw[l];
+            }
+        }
+    }
+};
+#endif
+
 } // namespace
 
 int run(const Parameters &par, const std::vector<Channel> &channels) {
     const auto scorer = std::find_if(std::begin(methods), std::end(methods),
                                      [&](const Scorer &s) { return par.profileScore == s.name; });
     require(scorer != std::end(methods), "Specify a valid --profile-score method");
+    const bool batched = par.profileBackend != "reference";
+    if (batched) {
+        const bool vectorLog = par.profileBackend == "avx2-vlog";
+        require(vectorLog || par.profileBackend == "avx2", "Unknown --profile-backend: " + par.profileBackend);
+        require(scorer->method == Overlap || (!vectorLog && scorer->method == Expected),
+                "avx2 supports overlap and expected, avx2-vlog supports overlap only");
+#ifndef MMSEQS_PROFILE_AVX2
+        require(false, "Requested profile backend requires a build targeting AVX2 and FMA");
+#elif !defined(MMSEQS_PROFILE_MVEC)
+        require(!vectorLog, "avx2-vlog requires a build with libmvec vector log2 support");
+#endif
+    }
     require(std::isfinite(par.profileGapOpen) && par.profileGapOpen >= par.profileGapExtend &&
             par.profileGapExtend > 0 && std::isfinite(par.profileOffset), "Require finite offset and gap open >= extension > 0");
     require(!FileUtil::fileExists(par.db3.c_str()) && !FileUtil::fileExists(par.db3Index.c_str()) &&
@@ -295,11 +414,19 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
     require(!alphabets.empty(), "At least one profile channel weight must be positive");
     Database query(par.db1, par, channels), target(par.db2, par, channels);
     const size_t maxLen = std::max(query.readers.front()->getMaxSeqLen(), target.readers.front()->getMaxSeqLen());
-    // Share prepared targets when affordable. Explicit mmap mode keeps only the current pair.
+    // Explicit mmap mode decodes only the current target or group per worker.
+    const bool allowCache = par.preloadMode != Parameters::PRELOAD_MODE_MMAP;
+#ifdef MMSEQS_PROFILE_AVX2
+    std::unique_ptr<Batches> batches;
+    if (batched) {
+        require(alphabets.size() <= 2, "AVX2 supports at most two active channels");
+        batches.reset(new Batches(target, alphabets, scorer->method, allowCache));
+    }
+#endif
     size_t bytes = target.columns * (1 + sizeof(Scores) + sizeof(double) +
                    (probabilities(scorer->method) ? sizeof(Distribution) : 0)) +
                    target.size() * (sizeof(Entry) + alphabets.size() * sizeof(Profile));
-    const bool cache = par.preloadMode != Parameters::PRELOAD_MODE_MMAP && bytes < Util::getTotalSystemMemory() / 4;
+    const bool cache = !batched && allowCache && bytes < Util::getTotalSystemMemory() / 4;
     std::vector<Entry> targets(cache ? target.size() : 0);
     DBWriter writer(par.db3.c_str(), par.db3Index.c_str(), par.threads, 0, Parameters::DBTYPE_GENERIC_DB);
     writer.open();
@@ -313,6 +440,15 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
         Sequence seq(maxLen + 1, Parameters::DBTYPE_HMM_PROFILE, matrix.get(), 0, false, false, false);
         Scratch scratch;
         Entry q, t;
+#ifdef MMSEQS_PROFILE_AVX2
+        BatchWorker worker;
+        if (batched) {
+#pragma omp for
+            for (size_t b = 0; b < batches->cached.size(); ++b) {
+                batches->prepareGroup(batches->cached[b], b * Simd::lanes, t, thread, seq);
+            }
+        }
+#endif
 #pragma omp for
         for (size_t i = 0; i < targets.size(); ++i) {
             target.read(targets[i], i, thread, seq, alphabets, scorer->method);
@@ -320,12 +456,24 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
 #pragma omp for schedule(dynamic, 1)
         for (size_t i = 0; i < query.size(); ++i) {
             query.read(q, i, thread, seq, alphabets, scorer->method);
+            const double *precomputed = nullptr;
+#ifdef MMSEQS_PROFILE_AVX2
+            if (batched) {
+                batches->compute(worker, q, t, thread, seq, par);
+                precomputed = worker.results.data();
+            }
+#endif
             std::ostringstream rows;
             rows.imbue(std::locale::classic());
             rows << std::setprecision(std::numeric_limits<double>::max_digits10);
             for (size_t j = 0; j < target.size(); ++j) {
-                if (!cache) target.read(t, j, thread, seq, alphabets, scorer->method);
-                const double raw = scorer->compute(q, cache ? targets[j] : t, alphabets, par, scratch);
+                double raw;
+                if (precomputed) {
+                    raw = precomputed[j];
+                } else {
+                    if (!cache) target.read(t, j, thread, seq, alphabets, scorer->method);
+                    raw = scorer->compute(q, cache ? targets[j] : t, alphabets, par, scratch);
+                }
                 require(std::isfinite(raw), "Non-finite profile score");
                 rows << target.key(j) << '\t' << raw << '\n';
             }

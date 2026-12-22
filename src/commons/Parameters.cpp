@@ -82,6 +82,7 @@ Parameters::Parameters():
         PARAM_MIN_SEQ_ID(PARAM_MIN_SEQ_ID_ID, "--min-seq-id", "Seq. id. threshold", "List matches above this sequence identity (for clustering) (range 0.0-1.0)", typeid(float), (void *) &seqIdThr, "^0(\\.[0-9]+)?|1(\\.0+)?$", MMseqsParameter::COMMAND_ALIGN),
         PARAM_MIN_ALN_LEN(PARAM_MIN_ALN_LEN_ID, "--min-aln-len", "Min alignment length", "Minimum alignment length (range 0-INT_MAX)", typeid(int), (void *) &alnLenThr, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_ALIGN),
         PARAM_PROFILE_SCORE(PARAM_PROFILE_SCORE_ID, "--profile-score", "Profile score", "Required method: reciprocal, overlap, expected, forward, reverse, half, legacy, normalized-reciprocal or normalized-expected", typeid(std::string), &profileScore, "^.*$"),
+        PARAM_PROFILE_BACKEND(PARAM_PROFILE_BACKEND_ID, "--profile-backend", "Profile backend", "reference (double), avx2 (float products for overlap/expected) or avx2-vlog (overlap with vector log2)", typeid(std::string), &profileBackend, "^.*$"),
         PARAM_PROFILE_GAP_OPEN(PARAM_PROFILE_GAP_OPEN_ID, "--profile-gap-open", "Profile gap open", "First gap position cost in bits", typeid(double), &profileGapOpen, "^([0-9]+([.][0-9]*)?|[.][0-9]+)$"),
         PARAM_PROFILE_GAP_EXTEND(PARAM_PROFILE_GAP_EXTEND_ID, "--profile-gap-extend", "Profile gap extension", "Additional gap position cost in bits", typeid(double), &profileGapExtend, "^([0-9]+([.][0-9]*)?|[.][0-9]+)$"),
         PARAM_PROFILE_OFFSET(PARAM_PROFILE_OFFSET_ID, "--profile-offset", "Profile score offset", "Add once per unmasked match cell in bits", typeid(double), &profileOffset, "^-?([0-9]+([.][0-9]*)?|[.][0-9]+)$"),
@@ -785,7 +786,7 @@ Parameters::Parameters():
     profile2pssm.push_back(&PARAM_COMPRESSED);
     profile2pssm.push_back(&PARAM_V);
 
-    profileprofilescore = {&PARAM_PROFILE_SCORE, &PARAM_PROFILE_GAP_OPEN,
+    profileprofilescore = {&PARAM_PROFILE_SCORE, &PARAM_PROFILE_BACKEND, &PARAM_PROFILE_GAP_OPEN,
                            &PARAM_PROFILE_GAP_EXTEND, &PARAM_PROFILE_OFFSET,
                            &PARAM_THREADS, &PARAM_PRELOAD_MODE, &PARAM_V};
 
@@ -2609,6 +2610,7 @@ void Parameters::setDefaults() {
     clusterSteps = 3;
     preloadMode = 0;
     profileScore.clear();
+    profileBackend = "reference";
     profileGapOpen = 5.5;
     profileGapExtend = 0.5;
     profileOffset = 0.0;

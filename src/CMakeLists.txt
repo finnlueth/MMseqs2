@@ -112,6 +112,29 @@ endif()
 
 # needed for concat.h
 include(CheckCXXSourceCompiles)
+
+# Optional AVX2 vector log2. Test the actual ABI with the framework's ISA
+# flags. Other builds retain the scalar log and the portable reference.
+include(CMakePushCheckState)
+cmake_push_check_state(RESET)
+set(CMAKE_REQUIRED_FLAGS "${MMSEQS_CXX_FLAGS}")
+set(CMAKE_REQUIRED_LIBRARIES mvec m)
+check_cxx_source_compiles([=[
+    #if !defined(__AVX2__) || !defined(__FMA__)
+    #error Requires AVX2 and FMA
+    #endif
+    #include <immintrin.h>
+    extern "C" __m256 _ZGVdN8v_log2f(__m256);
+    int main() {
+        return _mm256_movemask_ps(_ZGVdN8v_log2f(_mm256_set1_ps(1.f)));
+    }
+]=] MMSEQS_HAVE_PROFILE_MVEC)
+cmake_pop_check_state()
+if (MMSEQS_HAVE_PROFILE_MVEC)
+    target_compile_definitions(mmseqs-framework PRIVATE MMSEQS_PROFILE_MVEC=1)
+    target_link_libraries(mmseqs-framework mvec m)
+endif ()
+
 check_cxx_source_compiles("
         #include <stdlib.h>
         #include <fcntl.h>

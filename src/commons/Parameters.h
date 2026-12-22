@@ -446,6 +446,7 @@ public:
     bool   splitAA;                      // Split database by amino acid count instead
     int    preloadMode;                  // Preload mode of database
     std::string profileScore;
+    std::string profileBackend;
     double profileGapOpen, profileGapExtend, profileOffset;
     float  scoreBias;                    // Add this bias to the score when computing the alignements
     float  realignScoreBias;             // Add this bias additionally when realigning
@@ -866,6 +867,7 @@ public:
     PARAMETER(PARAM_MIN_SEQ_ID)
     PARAMETER(PARAM_MIN_ALN_LEN)
     PARAMETER(PARAM_PROFILE_SCORE)
+    PARAMETER(PARAM_PROFILE_BACKEND)
     PARAMETER(PARAM_PROFILE_GAP_OPEN)
     PARAMETER(PARAM_PROFILE_GAP_EXTEND)
     PARAMETER(PARAM_PROFILE_OFFSET)
