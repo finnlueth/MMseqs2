@@ -19,7 +19,6 @@ namespace ProfileProfile {
 namespace Simd {
 
 constexpr size_t lanes = 4;
-constexpr size_t tile = 64;
 using Result = std::array<double, lanes>;
 
 // Query features are position-major. Targets are feature-major, with the
@@ -39,7 +38,7 @@ struct Workspace {
     Scratch dp;
 };
 
-// Reuse each pair of target vectors across up to four query positions.
+// Reuse each pair of target vectors across a block of query positions.
 // Padding is confined to the target and rounds its stride up to 16 floats.
 template<size_t dimensions, size_t rows>
 inline void multiply(const float *query, const float *target, float *out, size_t stride) {
@@ -86,6 +85,10 @@ inline void logarithms(float *values, size_t count, bool vectorLog) {
 template<size_t dimensions, size_t channels>
 Result align(const Features &query, const Features &target, const std::array<double, 2> &weights,
              double open, double extend, double offset, bool vectorLog, Workspace &w) {
+    // Expected scores use 40 features, overlap uses 20. Fill each complete
+    // tile with whole blocks so only the final tile needs a remainder loop.
+    constexpr size_t block = dimensions == 40 ? 6 : 4;
+    constexpr size_t tile = dimensions == 40 ? 30 : 64;
     const size_t stride = target.mask.size();
     const size_t length = query.mask.size();
     const double impossible = -std::numeric_limits<double>::infinity();
@@ -102,7 +105,8 @@ Result align(const Features &query, const Features &target, const std::array<dou
             const float *t = target.channel[k].data();
             float *p = w.products[k].data();
             size_t i = 0;
-            for (; i + 4 <= rows; i += 4) multiply<dimensions, 4>(q + i * dimensions, t, p + i * stride, stride);
+            for (; i + block <= rows; i += block)
+                multiply<dimensions, block>(q + i * dimensions, t, p + i * stride, stride);
             for (; i < rows; ++i) multiply<dimensions, 1>(q + i * dimensions, t, p + i * stride, stride);
             if (dimensions == 20) logarithms(p, rows * stride, vectorLog);
         }

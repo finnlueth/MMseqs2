@@ -44,6 +44,25 @@ int main() {
         auto match = [&](size_t i, size_t j) { return corners(i % 4, j) + .125; };
         if (result[lane] != ProfileProfile::align(67, lane + 1, 5, .5, scratch, match)) return 7;
     }
+    // Positive matches force the optimum to span both 30-row boundaries.
+    // Exercise every remainder of a six-row block and reuse the workspace.
+    target.reset(64 * simd::lanes, 40, 2);
+    for (size_t j = 0; j < target.mask.size(); ++j) {
+        target.mask[j] = 3;
+        target.channel[0][j] = 2;
+        target.channel[1][j] = 2 * (j % simd::lanes + 1);
+    }
+    for (size_t n = 29; n <= 61; ++n) {
+        query.reset(n, 40, 2);
+        for (size_t i = 0; i < n; ++i) {
+            query.mask[i] = 3;
+            query.channel[0][40 * i] = query.channel[1][40 * i] = 1;
+        }
+        result = simd::align<40, 2>(query, target, {{1, 1}}, 5, .5, 0, false, workspace);
+        for (size_t lane = 0; lane < simd::lanes; ++lane) {
+            if (result[lane] != n * (lane + 2)) return 8;
+        }
+    }
 #endif
     return 0;
 }
