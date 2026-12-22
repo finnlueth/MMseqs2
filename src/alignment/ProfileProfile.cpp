@@ -419,7 +419,7 @@ struct Batches {
     size_t dimensions;
     std::array<double, 2> weights = {};
     std::vector<size_t> order;
-    std::vector<Simd::Features> cached;
+    std::vector<Simd::Features> cachedGroups, overlapTargets;
     decltype(&Simd::align<20, 1>) kernel;
 
     Batches(const Database &target, const std::vector<Alphabet> &channels, Method m, bool allowCache, bool filtered)
@@ -429,17 +429,30 @@ struct Batches {
         kernel = method == Overlap
             ? (alphabets.size() == 1 ? Simd::align<20, 1> : Simd::align<20, 2>)
             : (alphabets.size() == 1 ? Simd::align<40, 1> : Simd::align<40, 2>);
-        if (filtered) return;
+        const size_t bytesPerPosition = sizeof(int32_t) + dimensions * alphabets.size() * sizeof(float);
+        if (filtered) {
+            // Each list forms different groups. Overlap has identical query and
+            // target features, so cache each target once in position-major order.
+            if (allowCache && method == Overlap) {
+                // Database::columns counts every active channel. Masks are shared.
+                const size_t positions = db.columns / alphabets.size();
+                const size_t budget = Util::getTotalSystemMemory() / 4;
+                if (budget && db.size() <= (budget - 1) / sizeof(Simd::Features) &&
+                    positions <= (budget - 1 - db.size() * sizeof(Simd::Features)) / bytesPerPosition) {
+                    overlapTargets.resize(db.size());
+                }
+            }
+            return;
+        }
         const TargetList all{db.size(), nullptr};
         sortByLength(all, order);
         if (allowCache) {
             size_t bytes = 0;
             for (size_t j = 0; j < order.size(); j += Simd::lanes) {
-                bytes += sizeof(Simd::Features) + stride(all, order, j) *
-                         (sizeof(int32_t) + dimensions * alphabets.size() * sizeof(float));
+                bytes += sizeof(Simd::Features) + stride(all, order, j) * bytesPerPosition;
             }
             if (bytes < Util::getTotalSystemMemory() / 4) {
-                cached.resize((order.size() + Simd::lanes - 1) / Simd::lanes);
+                cachedGroups.resize((order.size() + Simd::lanes - 1) / Simd::lanes);
             }
         }
     }
@@ -458,11 +471,33 @@ struct Batches {
         return (length * Simd::lanes + 15) / 16 * 16;
     }
 
+    void packSingle(Simd::Features &out, const Entry &entry) const {
+        out.reset(entry.front().consensus.size(), dimensions, alphabets.size());
+        pack(entry, alphabets, method, out, true);
+    }
+
+    void interleave(const Simd::Features &src, Simd::Features &group, size_t lane) const {
+        for (size_t i = 0; i < src.mask.size(); ++i)
+            group.mask[i * Simd::lanes + lane] = src.mask[i];
+        for (size_t k = 0; k < alphabets.size(); ++k) {
+            for (size_t i = 0; i < src.mask.size(); ++i) {
+                if (!(src.mask[i] & (1 << k))) continue;
+                const float *row = src.channel[k].data() + i * states;
+                float *dst = group.channel[k].data() + i * Simd::lanes + lane;
+                for (size_t a = 0; a < states; ++a) dst[a * group.mask.size()] = row[a];
+            }
+        }
+    }
+
     void prepareGroup(Simd::Features &group, size_t start, Entry &tmp, int thread, Sequence &seq,
                       TargetList list, const std::vector<size_t> &slots, const std::vector<Entry> &targets) const {
         group.reset(stride(list, slots, start), dimensions, alphabets.size());
         for (size_t l = 0; l < Simd::lanes && start + l < slots.size(); ++l) {
             const size_t id = list[slots[start + l]];
+            if (!overlapTargets.empty()) {
+                interleave(overlapTargets[id], group, l);
+                continue;
+            }
             if (targets.empty()) db.read(tmp, id, thread, seq, alphabets, method);
             pack(targets.empty() ? tmp : targets[id], alphabets, method, group, false, l);
         }
@@ -472,13 +507,12 @@ struct Batches {
                  Sequence &seq, const Parameters &par, TargetList list, const std::vector<Entry> &targets) const {
         if (list.ids) sortByLength(list, w.order);
         const auto &slots = list.ids ? w.order : order;
-        w.query.reset(q.front().consensus.size(), dimensions, alphabets.size());
-        pack(q, alphabets, method, w.query, true);
+        packSingle(w.query, q);
         w.results.resize(slots.size());
         const bool vectorLog = par.profileBackend == "avx2-vlog";
         for (size_t j = 0; j < slots.size(); j += Simd::lanes) {
-            if (cached.empty()) prepareGroup(w.target, j, tmp, thread, seq, list, slots, targets);
-            const auto &group = cached.empty() ? w.target : cached[j / Simd::lanes];
+            if (cachedGroups.empty()) prepareGroup(w.target, j, tmp, thread, seq, list, slots, targets);
+            const auto &group = cachedGroups.empty() ? w.target : cachedGroups[j / Simd::lanes];
             const auto raw = kernel(w.query, group, weights, par.profileGapOpen, par.profileGapExtend,
                                     par.profileOffset, vectorLog, w.workspace);
             for (size_t l = 0; l < Simd::lanes && j + l < slots.size(); ++l) {
@@ -564,8 +598,9 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
     size_t bytes = target.columns * (1 + sizeof(Scores) + sizeof(double) +
                    (probabilities(scorer->method) ? sizeof(Distribution) : 0)) +
                    target.size() * (sizeof(Entry) + alphabets.size() * sizeof(Profile));
-    // Filtered SIMD groups differ by query. Cache individual profiles instead.
-    const bool cache = (!batched || filtered) && allowCache && bytes < Util::getTotalSystemMemory() / 4;
+    // Only scalar scoring and filtered SIMD expected scoring retain full entries.
+    const bool cache = (!batched || (filtered && scorer->method == Expected)) &&
+                       allowCache && bytes < Util::getTotalSystemMemory() / 4;
     std::vector<Entry> targets(cache ? target.size() : 0);
     DBWriter writer(par.db3.c_str(), par.db3Index.c_str(), par.threads, 0, Parameters::DBTYPE_GENERIC_DB);
     writer.open();
@@ -583,10 +618,16 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
         const TargetList all{target.size(), nullptr};
 #ifdef MMSEQS_PROFILE_AVX2
         BatchWorker worker;
-        if (batched) {
+        if (batched && !batches->overlapTargets.empty()) {
 #pragma omp for
-            for (size_t b = 0; b < batches->cached.size(); ++b) {
-                batches->prepareGroup(batches->cached[b], b * Simd::lanes, t, thread, seq,
+            for (size_t i = 0; i < batches->overlapTargets.size(); ++i) {
+                target.read(t, i, thread, seq, alphabets, scorer->method);
+                batches->packSingle(batches->overlapTargets[i], t);
+            }
+        } else if (batched) {
+#pragma omp for
+            for (size_t b = 0; b < batches->cachedGroups.size(); ++b) {
+                batches->prepareGroup(batches->cachedGroups[b], b * Simd::lanes, t, thread, seq,
                                       all, batches->order, targets);
             }
         }
