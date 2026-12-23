@@ -449,6 +449,8 @@ public:
     std::string profileBackend;
     std::string profileCandidates;
     std::string profileTargetMap;
+    std::string profileReferences;
+    std::string profileNormalizedOut;
     double profileGapOpen, profileGapExtend, profileOffset;
     float  scoreBias;                    // Add this bias to the score when computing the alignements
     float  realignScoreBias;             // Add this bias additionally when realigning
@@ -872,6 +874,8 @@ public:
     PARAMETER(PARAM_PROFILE_BACKEND)
     PARAMETER(PARAM_PROFILE_CANDIDATES)
     PARAMETER(PARAM_PROFILE_TARGET_MAP)
+    PARAMETER(PARAM_PROFILE_REFERENCES)
+    PARAMETER(PARAM_PROFILE_NORMALIZED_OUT)
     PARAMETER(PARAM_PROFILE_GAP_OPEN)
     PARAMETER(PARAM_PROFILE_GAP_EXTEND)
     PARAMETER(PARAM_PROFILE_OFFSET)

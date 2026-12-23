@@ -16,11 +16,13 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <locale>
 #include <memory>
 #include <numeric>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #ifdef OPENMP
 #include <omp.h>
 #endif
@@ -316,6 +318,11 @@ struct Candidates {
         return p != start;
     }
 
+    static bool keyPair(const std::string &line, DBKeyType &first, DBKeyType &second) {
+        const char *p = line.data(), *end = p + line.size();
+        return number(p, end, first) && p != end && *p++ == '\t' && number(p, end, second) && p == end;
+    }
+
     // Native prefilter rows also contain a signed score and diagonal.
     static bool skipInteger(const char *&p, const char *end, char delimiter) {
         if (p != end && *p == '-') ++p;
@@ -347,9 +354,8 @@ struct Candidates {
         std::vector<bool> seen(targets.size());
         std::string line;
         while (std::getline(input, line)) {
-            const char *p = line.data(), *end = p + line.size();
             DBKeyType from, to;
-            if (!number(p, end, from) || p == end || *p++ != '\t' || !number(p, end, to) || p != end) {
+            if (!keyPair(line, from, to)) {
                 fail("Expected two tab-separated keys at target map line " + std::to_string(mapping.size() + 1));
             }
             const size_t id = target.getId(to);
@@ -393,6 +399,93 @@ struct Candidates {
         }
     }
 };
+
+// The panel is always in native key space. The producer excludes self by
+// full identity, since query and target databases can use unrelated keys.
+using Panel = std::vector<size_t>;
+constexpr size_t panelSize = 512;
+
+std::vector<Panel> readPanels(const Parameters &par, const Database &query, const Database &target) {
+    std::ifstream input(par.profileReferences);
+    require(input.is_open(), "Cannot open profile references " + par.profileReferences);
+    const bool sameDB = FileUtil::getRealPathFromSymLink(par.db1Index) ==
+                        FileUtil::getRealPathFromSymLink(par.db2Index);
+    std::vector<Panel> panels(query.size());
+    std::string line;
+    size_t n = 0;
+    while (std::getline(input, line)) {
+        ++n;
+        DBKeyType q, t;
+        if (!Candidates::keyPair(line, q, t)) {
+            fail("Expected two tab-separated keys at reference line " + std::to_string(n));
+        }
+        const size_t i = query.readers.front()->getId(q), j = target.readers.front()->getId(t);
+        if (i == DB_ENTRY_NOT_FOUND || j == DB_ENTRY_NOT_FOUND || (sameDB && q == t)) {
+            fail("Unknown profile key or self reference at line " + std::to_string(n));
+        }
+        if (panels[i].size() == panelSize) fail("More than 512 references for query " + std::to_string(q));
+        panels[i].push_back(j);
+    }
+    require(input.eof() && !input.bad(), "Cannot read profile references");
+    for (size_t i = 0; i < panels.size(); ++i) {
+        Panel &p = panels[i];
+        std::sort(p.begin(), p.end());
+        if (p.size() != panelSize || std::adjacent_find(p.begin(), p.end()) != p.end()) {
+            fail("Expected 512 distinct reference targets for query " + std::to_string(query.key(i)));
+        }
+    }
+    return panels;
+}
+
+struct Background {
+    double median, spread;
+
+    Background(DBKeyType key, const Panel &panel, const std::vector<size_t> &merged, const double *scores) {
+        std::array<double, panelSize> sample;
+        for (size_t i = 0; i < panel.size(); ++i) {
+            // Exhaustive scores are already indexed by target ID.
+            const size_t slot = merged.empty() ? panel[i] :
+                std::lower_bound(merged.begin(), merged.end(), panel[i]) - merged.begin();
+            sample[i] = scores[slot];
+            if (!std::isfinite(sample[i])) fail("Non-finite reference score for query " + std::to_string(key));
+        }
+        std::sort(sample.begin(), sample.end());
+        // Linear quantiles, interpolated from the nearer endpoint as in NumPy.
+        auto quantile = [&](double p) {
+            const double x = (panelSize - 1) * p;
+            const size_t i = static_cast<size_t>(x);
+            const double t = x - i;
+            // Round the product separately even in FMA-enabled builds.
+            volatile double delta = (sample[i + 1] - sample[i]) * (t < .5 ? t : 1 - t);
+            return t < .5 ? sample[i] + delta : sample[i + 1] - delta;
+        };
+        median = quantile(.5);
+        spread = quantile(.9) - median;
+        if (!(spread > 0)) fail("Zero reference spread for query " + std::to_string(key));
+    }
+};
+
+// Both DB writers create temporary per-thread files before merging.
+void checkOutputs(const Parameters &par, bool scale) {
+    std::unordered_set<std::string> paths;
+    auto check = [&](const std::string &prefix) {
+        const auto dir = FileUtil::dirName(prefix);
+        const auto base = FileUtil::getRealPathFromSymLink(dir.empty() ? "/" : dir) + "/" + FileUtil::baseName(prefix);
+        auto fresh = [&](const std::string &path) {
+            require(paths.insert(path).second, "Overlapping score databases: " + path);
+            require(!FileUtil::fileExists(path.c_str()), "Score database already exists: " + path);
+        };
+        fresh(base);
+        fresh(base + ".index");
+        fresh(base + ".dbtype");
+        for (int i = 0; i < par.threads; ++i) {
+            fresh(base + "." + std::to_string(i));
+            fresh(base + ".index." + std::to_string(i));
+        }
+    };
+    check(par.db3);
+    if (scale) check(par.profileNormalizedOut);
+}
 
 // Positions in the output row are always in native key order. A null
 // index selects the complete target database without allocating a list.
@@ -547,14 +640,12 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
     }
     require(std::isfinite(par.profileGapOpen) && par.profileGapOpen >= par.profileGapExtend &&
             par.profileGapExtend > 0 && std::isfinite(par.profileOffset), "Require finite offset and gap open >= extension > 0");
-    require(!FileUtil::fileExists(par.db3.c_str()) && !FileUtil::fileExists(par.db3Index.c_str()) &&
-            !FileUtil::fileExists((par.db3 + ".dbtype").c_str()), "Score database already exists");
-
-    for (int i = 0; i < par.threads; ++i) {
-        const std::string suffix = "." + std::to_string(i);
-        require(!FileUtil::fileExists((par.db3 + suffix).c_str()) &&
-                !FileUtil::fileExists((par.db3Index + suffix).c_str()), "Score database shard already exists");
-    }
+    const bool scale = par.PARAM_PROFILE_REFERENCES.wasSet;
+    require(scale == par.PARAM_PROFILE_NORMALIZED_OUT.wasSet &&
+            (!scale || (!par.profileReferences.empty() && !par.profileNormalizedOut.empty())),
+            "Specify --profile-references FILE and --profile-normalized-out DB together");
+    require(!scale || scorer->method == Expected, "Reference panels require --profile-score expected");
+    checkOutputs(par, scale);
 
     std::vector<Alphabet> alphabets;
     std::unique_ptr<SubstitutionMatrix> matrix;
@@ -583,6 +674,7 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
     }
     require(!alphabets.empty(), "At least one profile channel weight must be positive");
     Database query(par.db1, par, channels), target(par.db2, par, channels);
+    const auto panels = scale ? readPanels(par, query, target) : std::vector<Panel>();
     std::unique_ptr<Candidates> candidates;
     if (filtered) candidates.reset(new Candidates(par, query, target));
     const size_t maxLen = std::max(query.readers.front()->getMaxSeqLen(), target.readers.front()->getMaxSeqLen());
@@ -603,6 +695,12 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
                        allowCache && bytes < Util::getTotalSystemMemory() / 4;
     std::vector<Entry> targets(cache ? target.size() : 0);
     DBWriter writer(par.db3.c_str(), par.db3Index.c_str(), par.threads, 0, Parameters::DBTYPE_GENERIC_DB);
+    std::unique_ptr<DBWriter> scaled;
+    if (scale) {
+        scaled.reset(new DBWriter(par.profileNormalizedOut.c_str(), (par.profileNormalizedOut + ".index").c_str(),
+                                  par.threads, 0, Parameters::DBTYPE_GENERIC_DB));
+        scaled->open();
+    }
     writer.open();
 #pragma omp parallel
     {
@@ -614,7 +712,8 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
         Sequence seq(maxLen + 1, Parameters::DBTYPE_HMM_PROFILE, matrix.get(), 0, false, false, false);
         Scratch scratch;
         Entry q, t;
-        std::vector<size_t> selected;
+        std::vector<size_t> selected, merged;
+        std::vector<double> scalar;
         const TargetList all{target.size(), nullptr};
 #ifdef MMSEQS_PROFILE_AVX2
         BatchWorker worker;
@@ -642,6 +741,12 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
             if (filtered) {
                 candidates->read(query.key(i), thread, selected);
                 list = {selected.size(), selected.data()};
+                if (scale) {
+                    merged.clear();
+                    std::set_union(selected.begin(), selected.end(), panels[i].begin(), panels[i].end(),
+                                   std::back_inserter(merged));
+                    list = {merged.size(), merged.data()};
+                }
             }
             query.read(q, i, thread, seq, alphabets, scorer->method);
             const double *precomputed = nullptr;
@@ -651,26 +756,43 @@ int run(const Parameters &par, const std::vector<Channel> &channels) {
                 precomputed = worker.results.data();
             }
 #endif
-            std::ostringstream rows;
-            rows.imbue(std::locale::classic());
-            rows << std::setprecision(std::numeric_limits<double>::max_digits10);
-            for (size_t slot = 0; slot < list.size; ++slot) {
-                const size_t j = list[slot];
-                double raw;
-                if (precomputed) {
-                    raw = precomputed[slot];
-                } else {
-                    if (!cache) target.read(t, j, thread, seq, alphabets, scorer->method);
-                    raw = scorer->compute(q, cache ? targets[j] : t, alphabets, par, scratch);
-                }
-                require(std::isfinite(raw), "Non-finite profile score");
-                rows << target.key(j) << '\t' << raw << '\n';
+            auto scalarScore = [&](size_t j) {
+                if (!cache) target.read(t, j, thread, seq, alphabets, scorer->method);
+                return scorer->compute(q, cache ? targets[j] : t, alphabets, par, scratch);
+            };
+            if (scale && !precomputed) {
+                scalar.resize(list.size);
+                for (size_t slot = 0; slot < list.size; ++slot) scalar[slot] = scalarScore(list[slot]);
+                precomputed = scalar.data();
             }
-            const std::string data = rows.str();
-            writer.writeData(data.data(), data.size(), query.key(i), thread);
+            auto write = [&](DBWriter &out, const Background *background) {
+                std::ostringstream rows;
+                rows.imbue(std::locale::classic());
+                rows << std::setprecision(std::numeric_limits<double>::max_digits10);
+                size_t next = 0;
+                for (size_t slot = 0; slot < list.size; ++slot) {
+                    const size_t j = list[slot];
+                    if (filtered && scale) {
+                        if (next == selected.size() || selected[next] != j) continue;
+                        ++next;
+                    }
+                    const double raw = precomputed ? precomputed[slot] : scalarScore(j);
+                    const double value = background ? (raw - background->median) / background->spread : raw;
+                    require(std::isfinite(value), "Non-finite profile score");
+                    rows << target.key(j) << '\t' << value << '\n';
+                }
+                const std::string data = rows.str();
+                out.writeData(data.data(), data.size(), query.key(i), thread);
+            };
+            if (scale) {
+                const Background background(query.key(i), panels[i], merged, precomputed);
+                write(*scaled, &background);
+            }
+            write(writer, nullptr);
         }
     }
     writer.close(true);
+    if (scaled) scaled->close(true);
     return EXIT_SUCCESS;
 }
 

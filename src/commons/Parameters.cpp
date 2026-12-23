@@ -85,6 +85,8 @@ Parameters::Parameters():
         PARAM_PROFILE_BACKEND(PARAM_PROFILE_BACKEND_ID, "--profile-backend", "Profile backend", "reference (double), avx2 (float products for overlap/expected) or avx2-vlog (overlap with vector log2)", typeid(std::string), &profileBackend, "^.*$"),
         PARAM_PROFILE_CANDIDATES(PARAM_PROFILE_CANDIDATES_ID, "--profile-candidates", "Profile candidates", "Optional prefilter DB keyed by native query keys. Requires --profile-target-map", typeid(std::string), &profileCandidates, "^.+$"),
         PARAM_PROFILE_TARGET_MAP(PARAM_PROFILE_TARGET_MAP_ID, "--profile-target-map", "Profile target map", "native for unchanged target keys, or a complete TSV of prefilter key and native target key", typeid(std::string), &profileTargetMap, "^.+$"),
+        PARAM_PROFILE_REFERENCES(PARAM_PROFILE_REFERENCES_ID, "--profile-references", "Profile references", "TSV of native query and target keys, 512 distinct nonself targets per query. Requires --profile-normalized-out", typeid(std::string), &profileReferences, "^.+$"),
+        PARAM_PROFILE_NORMALIZED_OUT(PARAM_PROFILE_NORMALIZED_OUT_ID, "--profile-normalized-out", "Normalized profile scores", "Additional generic DB for expected scores scaled by the reference panel. Requires --profile-references", typeid(std::string), &profileNormalizedOut, "^.+$"),
         PARAM_PROFILE_GAP_OPEN(PARAM_PROFILE_GAP_OPEN_ID, "--profile-gap-open", "Profile gap open", "First gap position cost in bits", typeid(double), &profileGapOpen, "^([0-9]+([.][0-9]*)?|[.][0-9]+)$"),
         PARAM_PROFILE_GAP_EXTEND(PARAM_PROFILE_GAP_EXTEND_ID, "--profile-gap-extend", "Profile gap extension", "Additional gap position cost in bits", typeid(double), &profileGapExtend, "^([0-9]+([.][0-9]*)?|[.][0-9]+)$"),
         PARAM_PROFILE_OFFSET(PARAM_PROFILE_OFFSET_ID, "--profile-offset", "Profile score offset", "Add once per unmasked match cell in bits", typeid(double), &profileOffset, "^-?([0-9]+([.][0-9]*)?|[.][0-9]+)$"),
@@ -791,6 +793,7 @@ Parameters::Parameters():
     profileprofilescore = {&PARAM_PROFILE_SCORE, &PARAM_PROFILE_BACKEND, &PARAM_PROFILE_GAP_OPEN,
                            &PARAM_PROFILE_GAP_EXTEND, &PARAM_PROFILE_OFFSET,
                            &PARAM_PROFILE_CANDIDATES, &PARAM_PROFILE_TARGET_MAP,
+                           &PARAM_PROFILE_REFERENCES, &PARAM_PROFILE_NORMALIZED_OUT,
                            &PARAM_THREADS, &PARAM_PRELOAD_MODE, &PARAM_V};
 
     // profile2seq (profile2consensus + profile2repseq)
@@ -2616,6 +2619,8 @@ void Parameters::setDefaults() {
     profileBackend = "reference";
     profileCandidates.clear();
     profileTargetMap.clear();
+    profileReferences.clear();
+    profileNormalizedOut.clear();
     profileGapOpen = 5.5;
     profileGapExtend = 0.5;
     profileOffset = 0.0;

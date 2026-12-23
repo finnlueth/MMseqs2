@@ -1241,7 +1241,9 @@ std::vector<Command> baseCommands = {
                                           {"neffFile", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::genericDb }}},
         {"profileprofilescore", profileprofilescore, &par.profileprofilescore, COMMAND_PROFILE_PROFILE,
                 "Score all or prefiltered pairs of amino acid profiles by local alignment",
-                "Generic DB with target key and raw score in bits per line, including zeros. No E-values.",
+                "Generic DB with target key and raw score in bits per line, including zeros. No E-values.\n"
+                "For expected, optionally write (raw - median) / (q90 - median) using 512 supplied references.\n"
+                "Exclude self by identity when preparing the panel. Reference-only hits are omitted from both outputs.",
                 "MMseqs2 contributors", "<i:queryProfile> <i:targetProfile> <o:scoreDB>",
                 CITATION_MMSEQS2, {{"queryProfile", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::profileDb},
                                    {"targetProfile", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::profileDb},
