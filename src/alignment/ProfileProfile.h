@@ -43,7 +43,8 @@ double align(size_t rows, size_t cols, double open, double extend, Scratch &scra
             horizontal = std::max(scratch.best[j-1] - open, horizontal - extend);
             const double m = diagonal + match(i, j-1);
             diagonal = h;
-            h = std::max(std::max(0.0, m), std::max(v, horizontal));
+            // Gaps first keeps this score-only maximum branchless on GCC 15.2 x86-64.
+            h = std::max(std::max(v, horizontal), std::max(0.0, m));
             maximum = std::max(maximum, h);
         }
     }

@@ -19,6 +19,15 @@ int main() {
     if (ProfileProfile::align(2, 3, 5, .5, scratch, single) != 35) return 5;
     auto positive = [](size_t, size_t) { return 32.0; };
     if (ProfileProfile::align(2049, 2049, 5, .5, scratch, positive) != 65568) return 6;
+    // Both gaps tie the diagonal in the center, at zero or above it.
+    for (double first : {5.0, 10.0}) {
+        auto tie = [first](size_t i, size_t j) {
+            if (i + j <= 1) return first;
+            if (i == 1 && j == 1) return -5.0;
+            return (i == 2 && j == 2) ? 20.0 : -100.0;
+        };
+        if (ProfileProfile::align(3, 3, 5, .5, scratch, tie) != first - 5 + 20) return 9;
+    }
 #ifdef MMSEQS_PROFILE_AVX2
     // A one-hot query makes the expected-score dot select one target
     // value exactly. Cover opposite gaps, a tile boundary and zero padding.
