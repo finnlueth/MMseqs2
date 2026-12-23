@@ -211,7 +211,10 @@ public:
 
     char* getData(size_t id, int thrIdx);
 
-    // A nonzero expected length includes the final NUL and requests an exact decode.
+    // Returns a NUL-terminated buffer reused on the next read by this thread.
+    // Pass the indexed length including the final NUL to reject a decoded
+    // size mismatch or an unfinished Zstd frame. Zero skips these checks.
+    // The caller must separately verify encoded bounds for untrusted input.
     char* getDataCompressed(size_t id, int thrIdx, size_t expectedLength = 0);
 
     char* getUnpadded(size_t id, int thrIdx);

@@ -392,6 +392,7 @@ template <typename T> char* DBReader<T>::getUnpadded(size_t id, int thrIdx) {
 template <typename T> char* DBReader<T>::getDataCompressed(size_t id, int thrIdx, size_t expectedLength) {
     char *data = getDataUncompressed(id);
 
+    // Variable-length records can put the encoded byte count at an unaligned address.
     unsigned int cSize;
     memcpy(&cSize, data, sizeof(cSize));
 
@@ -401,9 +402,11 @@ template <typename T> char* DBReader<T>::getDataCompressed(size_t id, int thrIdx
     bool isCompressed = (dataStart[cSize] == 0) ? true : false;
     if(isCompressed){
         ZSTD_inBuffer input = {cBuff, cSize, 0};
+        // Zstd advances output.pos. Keep that cursor across calls so the next
+        // chunk appends to the bytes already decoded for this record.
         ZSTD_outBuffer output = {compressedBuffers[thrIdx], compressedBufferSizes[thrIdx], 0};
         while (input.pos < input.size) {
-            // size of next compressed block
+            // Only zero indicates a completely decoded and flushed frame.
             size_t toRead = ZSTD_decompressStream(dstream[thrIdx], &output, &input);
             if (ZSTD_isError(toRead)) {
                 Debug(Debug::ERROR) << id << " ZSTD_decompressStream " << ZSTD_getErrorName(toRead) << "\n";
@@ -418,6 +421,8 @@ template <typename T> char* DBReader<T>::getDataCompressed(size_t id, int thrIdx
     }else{
         totalSize = cSize;
     }
+    // Both compressed and verbatim payloads exclude the NUL added below.
+    // A NUL at the indexed position alone could be left over from a prior read.
     if (expectedLength && totalSize + 1 != expectedLength) {
         Debug(Debug::ERROR) << "Unexpected decoded length at id " << id << "\n";
         EXIT(EXIT_FAILURE);
